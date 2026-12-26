@@ -791,47 +791,199 @@ const sanityConfig = {
   apiVersion: '2024-01-01',
 };
 
+// Escape text for safe HTML interpolation
+function escapeHtml(value) {
+  if (value == null) return '';
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// Allow only https: URLs or root-relative paths (/..., never //..., backslashes, or control chars)
+function sanitizeMediaUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  if (/[\x00-\x1f\x7f\\]/.test(rawUrl)) return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('//')) return null;
+    try {
+      const parsed = new URL(trimmed, 'https://example.invalid');
+      return parsed.origin === 'https://example.invalid' ? trimmed : null;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeLinkUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  if (/[\x00-\x1f\x7f\\]/.test(rawUrl)) return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === 'https:' || parsed.protocol === 'mailto:') ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function sanityFileRefToUrl(ref) {
+  if (typeof ref !== 'string') return null;
+  const match = /^file-([a-zA-Z0-9_-]+)-([a-zA-Z0-9]+)$/.exec(ref);
+  if (!match) return null;
+  const [, id, ext] = match;
+  return `https://cdn.sanity.io/files/${sanityConfig.projectId}/${sanityConfig.dataset}/${id}.${ext}`;
+}
+
+function sanityImageRefToUrl(ref) {
+  if (typeof ref !== 'string') return null;
+  const match = /^image-([a-zA-Z0-9_-]+)-(\d+x\d+)-([a-zA-Z0-9]+)$/.exec(ref);
+  if (!match) return null;
+  const [, id, dimensions, format] = match;
+  return `https://cdn.sanity.io/images/${sanityConfig.projectId}/${sanityConfig.dataset}/${id}-${dimensions}.${format}`;
+}
+
+function sanitizeVideoMimeType(mimeType) {
+  if (typeof mimeType !== 'string') return null;
+  const trimmed = mimeType.trim().toLowerCase();
+  return /^video\/(mp4|webm|ogg|quicktime)$/.test(trimmed) ? trimmed : null;
+}
+
 // Fetch from Sanity API
-async function sanityFetch(query) {
-  const url = `https://${sanityConfig.projectId}.api.sanity.io/v${sanityConfig.apiVersion}/data/query/${sanityConfig.dataset}?query=${encodeURIComponent(query)}`;
+async function sanityFetch(query, params = null) {
+  let url = `https://${sanityConfig.projectId}.api.sanity.io/v${sanityConfig.apiVersion}/data/query/${sanityConfig.dataset}?query=${encodeURIComponent(query)}`;
+  if (params && typeof params === 'object') {
+    for (const [key, value] of Object.entries(params)) {
+      url += `&%24${encodeURIComponent(key)}=${encodeURIComponent(JSON.stringify(value))}`;
+    }
+  }
   const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Sanity query failed: ${response.status}`);
+  }
   const data = await response.json();
   return data.result;
+}
+
+// Render a Portable Text span with all inline marks and link annotations
+function renderPortableTextSpan(child, markDefs) {
+  if (!child || typeof child !== 'object') return '';
+  let text = escapeHtml(child.text || '');
+  const marks = Array.isArray(child.marks) ? child.marks : [];
+  const defs = Array.isArray(markDefs) ? markDefs : [];
+
+  for (const mark of marks) {
+    if (mark === 'strong') {
+      text = `<strong>${text}</strong>`;
+    } else if (mark === 'em') {
+      text = `<em>${text}</em>`;
+    } else if (mark === 'code') {
+      text = `<code>${text}</code>`;
+    } else if (typeof mark === 'string') {
+      const def = defs.find(d => d && d._key === mark && d._type === 'link');
+      const safeHref = def ? sanitizeLinkUrl(def.href) : null;
+      if (safeHref) {
+        text = `<a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer">${text}</a>`;
+      }
+    }
+  }
+  return text;
 }
 
 // Convert Sanity Portable Text to HTML
 function portableTextToHtml(blocks) {
   if (!blocks || !Array.isArray(blocks)) return '';
 
-  return blocks.map(block => {
-    if (block._type === 'block') {
-      const children = block.children?.map(child => {
-        let text = child.text || '';
-        // Apply marks (bold, italic, etc.)
-        if (child.marks?.includes('strong')) text = `<strong>${text}</strong>`;
-        if (child.marks?.includes('em')) text = `<em>${text}</em>`;
-        if (child.marks?.includes('code')) text = `<code>${text}</code>`;
-        return text;
-      }).join('') || '';
+  const htmlParts = [];
+  let openList = null; // 'ol' | 'ul' | null
 
-      // Handle different block styles
-      switch (block.style) {
-        case 'h1': return `<h1>${children}</h1>`;
-        case 'h2': return `<h2>${children}</h2>`;
-        case 'h3': return `<h3>${children}</h3>`;
-        case 'h4': return `<h4>${children}</h4>`;
-        case 'blockquote': return `<blockquote>${children}</blockquote>`;
-        default: return `<p>${children}</p>`;
+  const closeList = () => {
+    if (openList) {
+      htmlParts.push(`</${openList}>`);
+      openList = null;
+    }
+  };
+
+  for (const block of blocks) {
+    if (!block || typeof block !== 'object') continue;
+
+    if (block._type === 'block') {
+      const children = (block.children || [])
+        .map(child => renderPortableTextSpan(child, block.markDefs))
+        .join('');
+
+      if (block.listItem === 'number' || block.listItem === 'bullet') {
+        const listTag = block.listItem === 'number' ? 'ol' : 'ul';
+        if (openList !== listTag) {
+          closeList();
+          htmlParts.push(`<${listTag} class="post-body-list">`);
+          openList = listTag;
+        }
+        htmlParts.push(`<li>${children}</li>`);
+        continue;
       }
+
+      closeList();
+      switch (block.style) {
+        case 'h1': htmlParts.push(`<h1>${children}</h1>`); break;
+        case 'h2': htmlParts.push(`<h2>${children}</h2>`); break;
+        case 'h3': htmlParts.push(`<h3>${children}</h3>`); break;
+        case 'h4': htmlParts.push(`<h4>${children}</h4>`); break;
+        case 'blockquote': htmlParts.push(`<blockquote>${children}</blockquote>`); break;
+        default: htmlParts.push(`<p>${children}</p>`); break;
+      }
+      continue;
     }
+
+    closeList();
+
+    if (block._type === 'divider') {
+      htmlParts.push('<hr class="post-divider">');
+      continue;
+    }
+
     if (block._type === 'image' && block.asset) {
-      const ref = block.asset._ref;
-      const [, id, dimensions, format] = ref.split('-');
-      const imageUrl = `https://cdn.sanity.io/images/${sanityConfig.projectId}/${sanityConfig.dataset}/${id}-${dimensions}.${format}`;
-      return `<img src="${imageUrl}" alt="${block.alt || ''}" loading="lazy">`;
+      const imageUrl = sanitizeMediaUrl(sanityImageRefToUrl(block.asset._ref));
+      if (!imageUrl) continue;
+      htmlParts.push(`<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(block.alt || '')}" loading="lazy">`);
+      continue;
     }
-    return '';
-  }).join('');
+
+    if (block._type === 'video') {
+      const rawUrl = block.url
+        || sanityFileRefToUrl(block.file?.asset?._ref)
+        || sanityFileRefToUrl(block.asset?._ref);
+      const safeUrl = sanitizeMediaUrl(rawUrl);
+      if (!safeUrl) continue;
+
+      const safeMimeType = sanitizeVideoMimeType(block.mimeType);
+      const rawPosterUrl = block.posterUrl || sanityImageRefToUrl(block.poster?.asset?._ref);
+      const safePosterUrl = sanitizeMediaUrl(rawPosterUrl);
+      const caption = typeof block.caption === 'string' ? block.caption.trim() : '';
+
+      const posterAttr = safePosterUrl ? ` poster="${escapeHtml(safePosterUrl)}"` : '';
+      const typeAttr = safeMimeType ? ` type="${escapeHtml(safeMimeType)}"` : '';
+      const captionHtml = caption
+        ? `<figcaption class="post-video-caption">${escapeHtml(caption)}</figcaption>`
+        : '';
+
+      htmlParts.push(`<figure class="post-video-figure"><div class="post-video-frame"><video class="post-video" controls playsinline preload="metadata"${posterAttr}><source src="${escapeHtml(safeUrl)}"${typeAttr}></video></div>${captionHtml}</figure>`);
+    }
+  }
+
+  closeList();
+  return htmlParts.join('');
 }
 
 // Format date for display
@@ -896,14 +1048,22 @@ function renderPostList(container, posts, forMobile = false) {
 
 async function loadPost(container, slug, posts, forMobile = false) {
   try {
-    const query = `*[_type == "post" && slug.current == "${slug}"][0] {
+    const query = `*[_type == "post" && slug.current == $slug][0] {
       title,
-      body,
+      body[] {
+        ...,
+        _type == "video" => {
+          ...,
+          "url": file.asset->url,
+          "mimeType": file.asset->mimeType,
+          "posterUrl": poster.asset->url
+        }
+      },
       publishedAt,
       "author": author->name,
       "mainImage": mainImage.asset._ref
     }`;
-    const post = await sanityFetch(query);
+    const post = await sanityFetch(query, { slug });
 
     if (!post) throw new Error('Post not found');
 
