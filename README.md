@@ -70,3 +70,40 @@ Portable Text block payload example:
   "caption": "Optional caption text"
 }
 ```
+
+### Horizontal divider block (`blockContent`)
+
+The Thoughts frontend supports horizontal divider blocks in `post.body` with `_type: "divider"` (rendered as a Win98-styled `<hr class="post-divider">`).
+
+Add this member to `blockContent.of` in Sanity Studio:
+
+```js
+{
+  name: 'divider',
+  title: 'Divider',
+  type: 'object',
+  fields: [
+    {
+      name: 'style',
+      title: 'Style',
+      type: 'string',
+      initialValue: 'default',
+      hidden: true,
+    },
+  ],
+  preview: {
+    prepare() {
+      return { title: 'Horizontal divider' };
+    },
+  },
+}
+```
+
+Portable Text block payload example:
+
+```json
+{
+  "_type": "divider",
+  "_key": "div00p"
+}
+```

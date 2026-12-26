@@ -802,17 +802,37 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
-// Allow only https: URLs or root-relative paths (/..., never //...)
+// Allow only https: URLs or root-relative paths (/..., never //..., backslashes, or control chars)
 function sanitizeMediaUrl(rawUrl) {
   if (typeof rawUrl !== 'string') return null;
+  if (/[\x00-\x1f\x7f\\]/.test(rawUrl)) return null;
   const trimmed = rawUrl.trim();
   if (!trimmed) return null;
   if (trimmed.startsWith('/')) {
-    return trimmed.startsWith('//') ? null : trimmed;
+    if (trimmed.startsWith('//')) return null;
+    try {
+      const parsed = new URL(trimmed, 'https://example.invalid');
+      return parsed.origin === 'https://example.invalid' ? trimmed : null;
+    } catch {
+      return null;
+    }
   }
   try {
     const parsed = new URL(trimmed);
     return parsed.protocol === 'https:' ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeLinkUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  if (/[\x00-\x1f\x7f\\]/.test(rawUrl)) return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === 'https:' || parsed.protocol === 'mailto:') ? parsed.href : null;
   } catch {
     return null;
   }
@@ -856,42 +876,96 @@ async function sanityFetch(query, params = null) {
   return data.result;
 }
 
+// Render a Portable Text span with all inline marks and link annotations
+function renderPortableTextSpan(child, markDefs) {
+  if (!child || typeof child !== 'object') return '';
+  let text = escapeHtml(child.text || '');
+  const marks = Array.isArray(child.marks) ? child.marks : [];
+  const defs = Array.isArray(markDefs) ? markDefs : [];
+
+  for (const mark of marks) {
+    if (mark === 'strong') {
+      text = `<strong>${text}</strong>`;
+    } else if (mark === 'em') {
+      text = `<em>${text}</em>`;
+    } else if (mark === 'code') {
+      text = `<code>${text}</code>`;
+    } else if (typeof mark === 'string') {
+      const def = defs.find(d => d && d._key === mark && d._type === 'link');
+      const safeHref = def ? sanitizeLinkUrl(def.href) : null;
+      if (safeHref) {
+        text = `<a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer">${text}</a>`;
+      }
+    }
+  }
+  return text;
+}
+
 // Convert Sanity Portable Text to HTML
 function portableTextToHtml(blocks) {
   if (!blocks || !Array.isArray(blocks)) return '';
 
-  return blocks.map(block => {
-    if (block._type === 'block') {
-      const children = block.children?.map(child => {
-        let text = child.text || '';
-        // Apply marks (bold, italic, etc.)
-        if (child.marks?.includes('strong')) text = `<strong>${text}</strong>`;
-        if (child.marks?.includes('em')) text = `<em>${text}</em>`;
-        if (child.marks?.includes('code')) text = `<code>${text}</code>`;
-        return text;
-      }).join('') || '';
+  const htmlParts = [];
+  let openList = null; // 'ol' | 'ul' | null
 
-      // Handle different block styles
-      switch (block.style) {
-        case 'h1': return `<h1>${children}</h1>`;
-        case 'h2': return `<h2>${children}</h2>`;
-        case 'h3': return `<h3>${children}</h3>`;
-        case 'h4': return `<h4>${children}</h4>`;
-        case 'blockquote': return `<blockquote>${children}</blockquote>`;
-        default: return `<p>${children}</p>`;
-      }
+  const closeList = () => {
+    if (openList) {
+      htmlParts.push(`</${openList}>`);
+      openList = null;
     }
+  };
+
+  for (const block of blocks) {
+    if (!block || typeof block !== 'object') continue;
+
+    if (block._type === 'block') {
+      const children = (block.children || [])
+        .map(child => renderPortableTextSpan(child, block.markDefs))
+        .join('');
+
+      if (block.listItem === 'number' || block.listItem === 'bullet') {
+        const listTag = block.listItem === 'number' ? 'ol' : 'ul';
+        if (openList !== listTag) {
+          closeList();
+          htmlParts.push(`<${listTag} class="post-body-list">`);
+          openList = listTag;
+        }
+        htmlParts.push(`<li>${children}</li>`);
+        continue;
+      }
+
+      closeList();
+      switch (block.style) {
+        case 'h1': htmlParts.push(`<h1>${children}</h1>`); break;
+        case 'h2': htmlParts.push(`<h2>${children}</h2>`); break;
+        case 'h3': htmlParts.push(`<h3>${children}</h3>`); break;
+        case 'h4': htmlParts.push(`<h4>${children}</h4>`); break;
+        case 'blockquote': htmlParts.push(`<blockquote>${children}</blockquote>`); break;
+        default: htmlParts.push(`<p>${children}</p>`); break;
+      }
+      continue;
+    }
+
+    closeList();
+
+    if (block._type === 'divider') {
+      htmlParts.push('<hr class="post-divider">');
+      continue;
+    }
+
     if (block._type === 'image' && block.asset) {
       const imageUrl = sanitizeMediaUrl(sanityImageRefToUrl(block.asset._ref));
-      if (!imageUrl) return '';
-      return `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(block.alt || '')}" loading="lazy">`;
+      if (!imageUrl) continue;
+      htmlParts.push(`<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(block.alt || '')}" loading="lazy">`);
+      continue;
     }
+
     if (block._type === 'video') {
       const rawUrl = block.url
         || sanityFileRefToUrl(block.file?.asset?._ref)
         || sanityFileRefToUrl(block.asset?._ref);
       const safeUrl = sanitizeMediaUrl(rawUrl);
-      if (!safeUrl) return '';
+      if (!safeUrl) continue;
 
       const safeMimeType = sanitizeVideoMimeType(block.mimeType);
       const rawPosterUrl = block.posterUrl || sanityImageRefToUrl(block.poster?.asset?._ref);
@@ -904,10 +978,12 @@ function portableTextToHtml(blocks) {
         ? `<figcaption class="post-video-caption">${escapeHtml(caption)}</figcaption>`
         : '';
 
-      return `<figure class="post-video-figure"><div class="post-video-frame"><video class="post-video" controls playsinline preload="metadata"${posterAttr}><source src="${escapeHtml(safeUrl)}"${typeAttr}></video></div>${captionHtml}</figure>`;
+      htmlParts.push(`<figure class="post-video-figure"><div class="post-video-frame"><video class="post-video" controls playsinline preload="metadata"${posterAttr}><source src="${escapeHtml(safeUrl)}"${typeAttr}></video></div>${captionHtml}</figure>`);
     }
-    return '';
-  }).join('');
+  }
+
+  closeList();
+  return htmlParts.join('');
 }
 
 // Format date for display

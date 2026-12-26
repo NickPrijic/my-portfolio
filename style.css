@@ -536,6 +536,27 @@ article img {
   overflow-wrap: break-word;
 }
 
+.post-divider {
+  border: 0;
+  border-top: 1px solid #808080;
+  border-bottom: 1px solid #ffffff;
+  height: 0;
+  margin: 20px 0;
+}
+
+article ol.post-body-list,
+article ul.post-body-list {
+  margin: 0 0 14px 0;
+  padding-left: 28px;
+}
+
+article ol.post-body-list li,
+article ul.post-body-list li {
+  margin-bottom: 8px;
+  line-height: 1.6;
+  overflow-wrap: break-word;
+}
+
 article blockquote {
   margin: 12px 0;
   padding: 8px 12px;
@@ -1635,6 +1656,15 @@ article code {
 
   .post-video-caption {
     font-size: 12px;
+  }
+
+  .post-divider {
+    margin: 16px 0;
+  }
+
+  article ol.post-body-list,
+  article ul.post-body-list {
+    padding-left: 24px;
   }
 
   /* Better mobile content sizing */
