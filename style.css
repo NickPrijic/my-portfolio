@@ -485,6 +485,57 @@ article img {
   height: auto;
 }
 
+.post-video-figure {
+  margin: 16px 0;
+  padding: 6px;
+  width: 100%;
+  max-width: min(100%, 640px);
+  box-sizing: border-box;
+  background: #c0c0c0;
+  /* Windows 98 raised frame */
+  border-top: 1px solid #ffffff;
+  border-left: 1px solid #ffffff;
+  border-bottom: 1px solid #000000;
+  border-right: 1px solid #000000;
+  box-shadow:
+    inset 1px 1px 0 #dfdfdf,
+    inset -1px -1px 0 #808080;
+}
+
+.post-video-frame {
+  background: #000000;
+  padding: 2px;
+  line-height: 0;
+  /* Windows 98 sunken media well */
+  border-top: 1px solid #808080;
+  border-left: 1px solid #808080;
+  border-bottom: 1px solid #ffffff;
+  border-right: 1px solid #ffffff;
+  box-shadow: inset 1px 1px 0 #000000;
+}
+
+.post-video {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  background: #000000;
+}
+
+.post-video-caption {
+  margin-top: 6px;
+  padding: 4px 6px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: #000000;
+  background: #dfdfdf;
+  border-top: 1px solid #808080;
+  border-left: 1px solid #808080;
+  border-bottom: 1px solid #ffffff;
+  border-right: 1px solid #ffffff;
+  overflow-wrap: break-word;
+}
+
 article blockquote {
   margin: 12px 0;
   padding: 8px 12px;
@@ -1575,6 +1626,15 @@ article code {
   .post-item .post-date {
     font-size: 11px;
     margin-top: 4px;
+  }
+
+  .post-video-figure {
+    margin: 14px 0;
+    padding: 4px;
+  }
+
+  .post-video-caption {
+    font-size: 12px;
   }
 
   /* Better mobile content sizing */

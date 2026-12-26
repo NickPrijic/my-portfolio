@@ -791,10 +791,67 @@ const sanityConfig = {
   apiVersion: '2024-01-01',
 };
 
+// Escape text for safe HTML interpolation
+function escapeHtml(value) {
+  if (value == null) return '';
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// Allow only https: URLs or root-relative paths (/..., never //...)
+function sanitizeMediaUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('/')) {
+    return trimmed.startsWith('//') ? null : trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function sanityFileRefToUrl(ref) {
+  if (typeof ref !== 'string') return null;
+  const match = /^file-([a-zA-Z0-9_-]+)-([a-zA-Z0-9]+)$/.exec(ref);
+  if (!match) return null;
+  const [, id, ext] = match;
+  return `https://cdn.sanity.io/files/${sanityConfig.projectId}/${sanityConfig.dataset}/${id}.${ext}`;
+}
+
+function sanityImageRefToUrl(ref) {
+  if (typeof ref !== 'string') return null;
+  const match = /^image-([a-zA-Z0-9_-]+)-(\d+x\d+)-([a-zA-Z0-9]+)$/.exec(ref);
+  if (!match) return null;
+  const [, id, dimensions, format] = match;
+  return `https://cdn.sanity.io/images/${sanityConfig.projectId}/${sanityConfig.dataset}/${id}-${dimensions}.${format}`;
+}
+
+function sanitizeVideoMimeType(mimeType) {
+  if (typeof mimeType !== 'string') return null;
+  const trimmed = mimeType.trim().toLowerCase();
+  return /^video\/(mp4|webm|ogg|quicktime)$/.test(trimmed) ? trimmed : null;
+}
+
 // Fetch from Sanity API
-async function sanityFetch(query) {
-  const url = `https://${sanityConfig.projectId}.api.sanity.io/v${sanityConfig.apiVersion}/data/query/${sanityConfig.dataset}?query=${encodeURIComponent(query)}`;
+async function sanityFetch(query, params = null) {
+  let url = `https://${sanityConfig.projectId}.api.sanity.io/v${sanityConfig.apiVersion}/data/query/${sanityConfig.dataset}?query=${encodeURIComponent(query)}`;
+  if (params && typeof params === 'object') {
+    for (const [key, value] of Object.entries(params)) {
+      url += `&%24${encodeURIComponent(key)}=${encodeURIComponent(JSON.stringify(value))}`;
+    }
+  }
   const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Sanity query failed: ${response.status}`);
+  }
   const data = await response.json();
   return data.result;
 }
@@ -825,10 +882,29 @@ function portableTextToHtml(blocks) {
       }
     }
     if (block._type === 'image' && block.asset) {
-      const ref = block.asset._ref;
-      const [, id, dimensions, format] = ref.split('-');
-      const imageUrl = `https://cdn.sanity.io/images/${sanityConfig.projectId}/${sanityConfig.dataset}/${id}-${dimensions}.${format}`;
-      return `<img src="${imageUrl}" alt="${block.alt || ''}" loading="lazy">`;
+      const imageUrl = sanitizeMediaUrl(sanityImageRefToUrl(block.asset._ref));
+      if (!imageUrl) return '';
+      return `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(block.alt || '')}" loading="lazy">`;
+    }
+    if (block._type === 'video') {
+      const rawUrl = block.url
+        || sanityFileRefToUrl(block.file?.asset?._ref)
+        || sanityFileRefToUrl(block.asset?._ref);
+      const safeUrl = sanitizeMediaUrl(rawUrl);
+      if (!safeUrl) return '';
+
+      const safeMimeType = sanitizeVideoMimeType(block.mimeType);
+      const rawPosterUrl = block.posterUrl || sanityImageRefToUrl(block.poster?.asset?._ref);
+      const safePosterUrl = sanitizeMediaUrl(rawPosterUrl);
+      const caption = typeof block.caption === 'string' ? block.caption.trim() : '';
+
+      const posterAttr = safePosterUrl ? ` poster="${escapeHtml(safePosterUrl)}"` : '';
+      const typeAttr = safeMimeType ? ` type="${escapeHtml(safeMimeType)}"` : '';
+      const captionHtml = caption
+        ? `<figcaption class="post-video-caption">${escapeHtml(caption)}</figcaption>`
+        : '';
+
+      return `<figure class="post-video-figure"><div class="post-video-frame"><video class="post-video" controls playsinline preload="metadata"${posterAttr}><source src="${escapeHtml(safeUrl)}"${typeAttr}></video></div>${captionHtml}</figure>`;
     }
     return '';
   }).join('');
@@ -896,14 +972,22 @@ function renderPostList(container, posts, forMobile = false) {
 
 async function loadPost(container, slug, posts, forMobile = false) {
   try {
-    const query = `*[_type == "post" && slug.current == "${slug}"][0] {
+    const query = `*[_type == "post" && slug.current == $slug][0] {
       title,
-      body,
+      body[] {
+        ...,
+        _type == "video" => {
+          ...,
+          "url": file.asset->url,
+          "mimeType": file.asset->mimeType,
+          "posterUrl": poster.asset->url
+        }
+      },
       publishedAt,
       "author": author->name,
       "mainImage": mainImage.asset._ref
     }`;
-    const post = await sanityFetch(query);
+    const post = await sanityFetch(query, { slug });
 
     if (!post) throw new Error('Post not found');
 
