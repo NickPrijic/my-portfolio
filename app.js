@@ -632,7 +632,7 @@ function openFolderWindow(icon) {
 }
 
 // Mobile full-screen view
-function openMobileView(icon) {
+function openMobileView(icon, options = {}) {
   const mobileView = document.getElementById('mobile-view');
   const mobileTitle = document.getElementById('mobile-title');
   const mobileContent = document.getElementById('mobile-content');
@@ -648,7 +648,7 @@ function openMobileView(icon) {
   mobileView.classList.remove('video-mode');
 
   // Load content
-  loadMobileContent(contentEl, icon.id);
+  loadMobileContent(contentEl, icon.id, options);
 
   // Show mobile view
   mobileView.classList.add('active');
@@ -665,13 +665,22 @@ function closeMobileView() {
   }
   mobileView.classList.remove('active', 'video-mode');
   currentMobileView = null;
-  window.location.hash = '';
+  // Cancel any in-flight Thoughts load so a late response cannot write into the
+  // closed view or restore #/thoughts/<slug> and reopen it.
+  nextThoughtsRender();
+  currentPostSlug = null;
+  thoughtsPostRendered = false;
+  clearUrlHash();
 }
 
-async function loadMobileContent(container, id) {
+async function loadMobileContent(container, id, options = {}) {
   switch (id) {
     case 'thoughts':
-      await loadThoughtsContent(container, true);
+      if (options.thoughtsRoute) {
+        await showThoughtsRoute(container, options.thoughtsRoute, true);
+      } else {
+        await loadThoughtsContent(container, true);
+      }
       break;
     case 'myspace':
       await loadMyspaceContent(container);
@@ -690,7 +699,7 @@ function svgToDataUri(svgString) {
 }
 
 // Desktop window (WinBox)
-function openDesktopWindow(icon) {
+function openDesktopWindow(icon, options = {}) {
   // If window already open, focus it
   if (openWindows.has(icon.id)) {
     openWindows.get(icon.id).focus();
@@ -731,6 +740,14 @@ function openDesktopWindow(icon) {
     class: ['window-98'],
     onclose: function() {
       openWindows.delete(icon.id);
+      if (icon.id === 'thoughts') {
+        // Cancel in-flight Thoughts loads and drop #/thoughts/<slug>, so
+        // reopening Thoughts from the icon shows the list at a clean URL.
+        nextThoughtsRender();
+        currentPostSlug = null;
+        thoughtsPostRendered = false;
+        clearUrlHash();
+      }
       updateTaskbar();
       return false;
     },
@@ -741,7 +758,7 @@ function openDesktopWindow(icon) {
 
   openWindows.set(icon.id, win);
   updateTaskbar();
-  loadWindowContent(win, icon.id);
+  loadWindowContent(win, icon.id, options);
 }
 
 // Taskbar management
@@ -760,7 +777,7 @@ function updateTaskbar() {
 }
 
 // Content loading
-async function loadWindowContent(win, id) {
+async function loadWindowContent(win, id, options = {}) {
   const contentEl = document.createElement('div');
   contentEl.className = 'window-content';
 
@@ -769,9 +786,18 @@ async function loadWindowContent(win, id) {
     contentEl.classList.add('thoughts-content');
   }
 
+  // Mount before the async load so a deep-linked post can render into this
+  // container immediately, instead of waiting for the index fetch to finish.
+  win.body.innerHTML = '';
+  win.body.appendChild(contentEl);
+
   switch (id) {
     case 'thoughts':
-      await loadThoughtsContent(contentEl);
+      if (options.thoughtsRoute) {
+        await showThoughtsRoute(contentEl, options.thoughtsRoute, false);
+      } else {
+        await loadThoughtsContent(contentEl);
+      }
       break;
     case 'myspace':
       await loadMyspaceContent(contentEl);
@@ -779,9 +805,6 @@ async function loadWindowContent(win, id) {
     default:
       contentEl.innerHTML = '<p>Content not found.</p>';
   }
-
-  win.body.innerHTML = '';
-  win.body.appendChild(contentEl);
 }
 
 // Sanity.io configuration
@@ -996,8 +1019,62 @@ function formatDate(dateString) {
 // Thoughts (Blog) content
 let currentPostSlug = null;
 let cachedPosts = null;
+// Monotonic navigation token. Every Thoughts view change (index, post, not-found)
+// takes the next value; an async Sanity response may write only if its token is
+// still the latest, so an older in-flight fetch can never overwrite a newer view.
+let thoughtsRenderSeq = 0;
+// True only after the current post slug has finished rendering (post, not-found,
+// or error). False while that slug is still loading or the list is showing.
+let thoughtsPostRendered = false;
+
+function nextThoughtsRender() {
+  thoughtsRenderSeq += 1;
+  return thoughtsRenderSeq;
+}
+
+function isThoughtsDeepLink(hash) {
+  return typeof hash === 'string' && hash.startsWith('#/thoughts/');
+}
+
+// Parse "#/thoughts/<slug>". Returns null when the hash is not a Thoughts post
+// route, otherwise { ok, slug }. Malformed percent-encoding, empty slugs, and
+// slugs containing "/" are reported as not ok instead of throwing.
+function parseThoughtsRoute(hash) {
+  if (!isThoughtsDeepLink(hash)) return null;
+  const raw = hash.slice('#/thoughts/'.length);
+  let decoded;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch (e) {
+    return { ok: false, slug: '' };
+  }
+  const slug = decoded.trim();
+  if (!slug || slug.includes('/')) return { ok: false, slug: '' };
+  return { ok: true, slug };
+}
+
+// Remove the hash without leaving a stray "#" and without firing hashchange.
+function clearUrlHash() {
+  if (window.location.hash || window.location.href.endsWith('#')) {
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+  }
+}
+
+function setThoughtsPostHash(slug) {
+  const next = '#/thoughts/' + encodeURIComponent(slug);
+  if (window.location.hash !== next) {
+    window.location.hash = '/thoughts/' + encodeURIComponent(slug);
+  }
+}
+
+function thoughtsBackButtonHtml() {
+  return '<button type="button" class="back-button" onclick="goBackToList(this)">← Back to Thoughts</button>';
+}
 
 async function loadThoughtsContent(container, forMobile = false) {
+  const seq = nextThoughtsRender();
+  currentPostSlug = null;
+  thoughtsPostRendered = false;
   try {
     const query = `*[_type == "post"] | order(publishedAt desc) {
       _id,
@@ -1008,9 +1085,11 @@ async function loadThoughtsContent(container, forMobile = false) {
       "mainImage": mainImage.asset._ref
     }`;
     const posts = await sanityFetch(query);
+    if (seq !== thoughtsRenderSeq) return;
     cachedPosts = posts;
     renderPostList(container, posts, forMobile);
   } catch (error) {
+    if (seq !== thoughtsRenderSeq) return;
     container.innerHTML = `
       <h1>Thoughts</h1>
       <p>A collection of writings and ideas.</p>
@@ -1033,9 +1112,9 @@ function renderPostList(container, posts, forMobile = false) {
     <h1>Thoughts</h1>
     <ul class="post-list">
       ${posts.map(post => `
-        <li class="post-item" data-slug="${post.slug}">
-          <div class="post-title">${post.title}</div>
-          <div class="post-date">${formatDate(post.publishedAt)}</div>
+        <li class="post-item" data-slug="${escapeHtml(post.slug)}">
+          <div class="post-title">${escapeHtml(post.title)}</div>
+          <div class="post-date">${escapeHtml(formatDate(post.publishedAt))}</div>
         </li>
       `).join('')}
     </ul>
@@ -1046,7 +1125,43 @@ function renderPostList(container, posts, forMobile = false) {
   });
 }
 
+function renderPostNotFound(container, forMobile = false) {
+  // Static copy only: never interpolate the requested slug.
+  container.innerHTML = `
+    ${thoughtsBackButtonHtml()}
+    <p class="post-not-found">Post not found.</p>
+    <p><em>This post may have moved or the link is invalid.</em></p>
+  `;
+  // Sentinel keeps the mobile back button on the "return to list" path.
+  currentPostSlug = currentPostSlug || '__not-found__';
+  thoughtsPostRendered = true;
+}
+
+function renderPostError(container) {
+  container.innerHTML = `
+    ${thoughtsBackButtonHtml()}
+    <p>Error loading post.</p>
+  `;
+  currentPostSlug = currentPostSlug || '__error__';
+  thoughtsPostRendered = true;
+}
+
+async function showThoughtsRoute(container, route, forMobile = false) {
+  if (!route || !route.ok) {
+    nextThoughtsRender();
+    thoughtsPostRendered = false;
+    renderPostNotFound(container, forMobile);
+    return;
+  }
+  await loadPost(container, route.slug, cachedPosts, forMobile);
+}
+
 async function loadPost(container, slug, posts, forMobile = false) {
+  const seq = nextThoughtsRender();
+  // Mark the post as the current view immediately, so Back/close while the
+  // fetch is still in flight is treated as leaving a post, not as "no post".
+  currentPostSlug = slug || '__loading__';
+  thoughtsPostRendered = false;
   try {
     const query = `*[_type == "post" && slug.current == $slug][0] {
       title,
@@ -1064,23 +1179,30 @@ async function loadPost(container, slug, posts, forMobile = false) {
       "mainImage": mainImage.asset._ref
     }`;
     const post = await sanityFetch(query, { slug });
+    if (seq !== thoughtsRenderSeq) return;
 
-    if (!post) throw new Error('Post not found');
+    if (!post) {
+      renderPostNotFound(container, forMobile);
+      currentPostSlug = slug || '__not-found__';
+      thoughtsPostRendered = true;
+      return;
+    }
 
     const bodyHtml = portableTextToHtml(post.body);
     let mainImageHtml = '';
 
     if (post.mainImage) {
-      const [, id, dimensions, format] = post.mainImage.split('-');
-      const imageUrl = `https://cdn.sanity.io/images/${sanityConfig.projectId}/${sanityConfig.dataset}/${id}-${dimensions}.${format}`;
-      mainImageHtml = `<img src="${imageUrl}" alt="${post.title}" class="post-main-image" loading="lazy">`;
+      const imageUrl = sanitizeMediaUrl(sanityImageRefToUrl(post.mainImage));
+      if (imageUrl) {
+        mainImageHtml = `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(post.title)}" class="post-main-image" loading="lazy">`;
+      }
     }
 
     const articleContent = `
-      <h1>${post.title}</h1>
+      <h1>${escapeHtml(post.title)}</h1>
       <div class="post-meta">
-        ${post.author ? `<span class="post-author">By ${post.author}</span>` : ''}
-        ${post.publishedAt ? `<span class="post-date">${formatDate(post.publishedAt)}</span>` : ''}
+        ${post.author ? `<span class="post-author">By ${escapeHtml(post.author)}</span>` : ''}
+        ${post.publishedAt ? `<span class="post-date">${escapeHtml(formatDate(post.publishedAt))}</span>` : ''}
       </div>
       ${mainImageHtml}
       ${bodyHtml}
@@ -1090,25 +1212,29 @@ async function loadPost(container, slug, posts, forMobile = false) {
       container.innerHTML = `<article>${articleContent}</article>`;
     } else {
       container.innerHTML = `
-        <button class="back-button" onclick="goBackToList(this)">← Back to list</button>
+        <button type="button" class="back-button" onclick="goBackToList(this)">← Back to list</button>
         <article>${articleContent}</article>
       `;
     }
 
     currentPostSlug = slug;
-    window.location.hash = `/thoughts/${slug}`;
+    thoughtsPostRendered = true;
+    setThoughtsPostHash(slug);
   } catch (error) {
-    const errorContent = forMobile
-      ? '<p>Error loading post.</p>'
-      : `<button class="back-button" onclick="goBackToList(this)">← Back to list</button><p>Error loading post.</p>`;
-    container.innerHTML = errorContent;
+    if (seq !== thoughtsRenderSeq) return;
+    renderPostError(container);
+    currentPostSlug = slug || '__error__';
+    thoughtsPostRendered = true;
   }
 }
 
 function goBackToList(btn) {
   const container = btn.closest('.window-content');
-  loadThoughtsContent(container, isMobile());
-  window.location.hash = '';
+  currentPostSlug = null;
+  thoughtsPostRendered = false;
+  if (container) loadThoughtsContent(container, isMobile());
+  else nextThoughtsRender();
+  clearUrlHash();
 }
 
 // MySpace profile content
@@ -1171,38 +1297,65 @@ async function loadMyspaceContent(container) {
 }
 
 // Hash routing for direct links to blog posts
+function getThoughtsContainer() {
+  if (isMobile()) {
+    if (currentMobileView !== 'thoughts') return null;
+    return document.querySelector('#mobile-content .window-content');
+  }
+  const win = openWindows.get('thoughts');
+  if (!win) return null;
+  return win.body.querySelector('.window-content');
+}
+
+function openThoughtsDeepLink(route) {
+  const thoughtsIcon = icons.find(i => i.id === 'thoughts');
+  if (!thoughtsIcon || !route) return;
+
+  if (isMobile()) {
+    if (currentMobileView !== 'thoughts') {
+      // Open Thoughts directly on the post; skip the index fetch entirely.
+      openMobileView(thoughtsIcon, { thoughtsRoute: route });
+      return;
+    }
+  } else if (!openWindows.has('thoughts')) {
+    openDesktopWindow(thoughtsIcon, { thoughtsRoute: route });
+    return;
+  } else {
+    openWindows.get('thoughts').focus();
+  }
+
+  // Same slug already rendered: focus only. Do not refetch, which would bump
+  // the render token and could race with Back/Forward.
+  if (route.ok && thoughtsPostRendered && currentPostSlug === route.slug) {
+    return;
+  }
+
+  const container = getThoughtsContainer();
+  if (container) showThoughtsRoute(container, route, isMobile());
+}
+
+function showThoughtsListFromHash() {
+  // Browser Back to an empty hash while a post (or not-found state) is showing,
+  // including while that post is still loading.
+  if (!currentPostSlug) return;
+  const container = getThoughtsContainer();
+  // Invalidate the in-flight post even if the Thoughts container is gone.
+  // loadThoughtsContent bumps the token again when the container exists.
+  nextThoughtsRender();
+  currentPostSlug = null;
+  thoughtsPostRendered = false;
+  if (container) loadThoughtsContent(container, isMobile());
+}
+
 function handleHashChange() {
   const hash = window.location.hash;
-  if (hash.startsWith('#/thoughts/')) {
-    const slug = hash.replace('#/thoughts/', '');
-    const thoughtsIcon = icons.find(i => i.id === 'thoughts');
-
-    if (isMobile()) {
-      // Mobile: open mobile view and load post
-      if (currentMobileView !== 'thoughts') {
-        openMobileView(thoughtsIcon);
-      }
-      setTimeout(() => {
-        const container = document.querySelector('#mobile-content .window-content');
-        if (container) {
-          loadPost(container, slug, cachedPosts, true);
-        }
-      }, 100);
-    } else {
-      // Desktop: open window and load post
-      if (!openWindows.has('thoughts')) {
-        openDesktopWindow(thoughtsIcon);
-      }
-      setTimeout(() => {
-        const win = openWindows.get('thoughts');
-        if (win) {
-          const container = win.body.querySelector('.window-content');
-          if (container) {
-            loadPost(container, slug, cachedPosts, false);
-          }
-        }
-      }, 100);
-    }
+  const route = parseThoughtsRoute(hash);
+  if (route) {
+    openThoughtsDeepLink(route);
+    return;
+  }
+  if (!hash || hash === '#') {
+    showThoughtsListFromHash();
   }
 }
 
@@ -1289,9 +1442,10 @@ function initMobileBackButton() {
     if (currentMobileView === 'thoughts' && currentPostSlug) {
       const container = document.querySelector('#mobile-content .window-content');
       if (container) {
-        loadThoughtsContent(container, true);
         currentPostSlug = null;
-        window.location.hash = '';
+        thoughtsPostRendered = false;
+        loadThoughtsContent(container, true);
+        clearUrlHash();
         return;
       }
     }
@@ -1588,8 +1742,19 @@ function openMySpaceOnLoad() {
   if (myspaceIcon) handleIconClick(myspaceIcon);
 }
 
-function initBootScreen() {
+function initBootScreen(skipForDeepLink = false) {
   const bootScreen = document.getElementById('boot-screen');
+
+  // A direct Thoughts post link lands straight on the post: no boot screen and
+  // no desktop MySpace auto-open.
+  if (skipForDeepLink) {
+    if (bootScreen) {
+      bootScreen.classList.add('instant-hide');
+      bootScreen.remove();
+    }
+    markBootScreenSeen();
+    return;
+  }
 
   if (!shouldShowBootScreen()) {
     // Instantly hide without animation
@@ -1621,18 +1786,21 @@ function initBootScreen() {
 
 // Initialize app
 function init() {
-  initBootScreen();
+  const initialRoute = parseThoughtsRoute(window.location.hash);
+  initBootScreen(Boolean(initialRoute));
   initIcons();
   initQuickLaunch();
   initTaskbar();
   initKeyboard();
   initMobileBackButton();
   initResizeHandler();
-  // Clear any leftover hash on fresh load so windows don't auto-open
-  if (window.location.hash) {
-    history.replaceState(null, '', window.location.pathname);
+  // Clear any leftover non-Thoughts hash on fresh load so windows don't auto-open.
+  // Keep #/thoughts/<slug> so a cold deep link can open the post.
+  if (window.location.hash && !initialRoute) {
+    history.replaceState(null, '', window.location.pathname + window.location.search);
   }
   window.addEventListener('hashchange', handleHashChange);
+  if (initialRoute) handleHashChange();
 }
 
 init();
