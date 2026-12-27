@@ -665,7 +665,11 @@ function closeMobileView() {
   }
   mobileView.classList.remove('active', 'video-mode');
   currentMobileView = null;
+  // Cancel any in-flight Thoughts load so a late response cannot write into the
+  // closed view or restore #/thoughts/<slug> and reopen it.
+  nextThoughtsRender();
   currentPostSlug = null;
+  thoughtsPostRendered = false;
   clearUrlHash();
 }
 
@@ -736,6 +740,14 @@ function openDesktopWindow(icon, options = {}) {
     class: ['window-98'],
     onclose: function() {
       openWindows.delete(icon.id);
+      if (icon.id === 'thoughts') {
+        // Cancel in-flight Thoughts loads and drop #/thoughts/<slug>, so
+        // reopening Thoughts from the icon shows the list at a clean URL.
+        nextThoughtsRender();
+        currentPostSlug = null;
+        thoughtsPostRendered = false;
+        clearUrlHash();
+      }
       updateTaskbar();
       return false;
     },
@@ -1011,6 +1023,9 @@ let cachedPosts = null;
 // takes the next value; an async Sanity response may write only if its token is
 // still the latest, so an older in-flight fetch can never overwrite a newer view.
 let thoughtsRenderSeq = 0;
+// True only after the current post slug has finished rendering (post, not-found,
+// or error). False while that slug is still loading or the list is showing.
+let thoughtsPostRendered = false;
 
 function nextThoughtsRender() {
   thoughtsRenderSeq += 1;
@@ -1059,6 +1074,7 @@ function thoughtsBackButtonHtml() {
 async function loadThoughtsContent(container, forMobile = false) {
   const seq = nextThoughtsRender();
   currentPostSlug = null;
+  thoughtsPostRendered = false;
   try {
     const query = `*[_type == "post"] | order(publishedAt desc) {
       _id,
@@ -1118,6 +1134,7 @@ function renderPostNotFound(container, forMobile = false) {
   `;
   // Sentinel keeps the mobile back button on the "return to list" path.
   currentPostSlug = currentPostSlug || '__not-found__';
+  thoughtsPostRendered = true;
 }
 
 function renderPostError(container) {
@@ -1126,11 +1143,13 @@ function renderPostError(container) {
     <p>Error loading post.</p>
   `;
   currentPostSlug = currentPostSlug || '__error__';
+  thoughtsPostRendered = true;
 }
 
 async function showThoughtsRoute(container, route, forMobile = false) {
   if (!route || !route.ok) {
     nextThoughtsRender();
+    thoughtsPostRendered = false;
     renderPostNotFound(container, forMobile);
     return;
   }
@@ -1139,6 +1158,10 @@ async function showThoughtsRoute(container, route, forMobile = false) {
 
 async function loadPost(container, slug, posts, forMobile = false) {
   const seq = nextThoughtsRender();
+  // Mark the post as the current view immediately, so Back/close while the
+  // fetch is still in flight is treated as leaving a post, not as "no post".
+  currentPostSlug = slug || '__loading__';
+  thoughtsPostRendered = false;
   try {
     const query = `*[_type == "post" && slug.current == $slug][0] {
       title,
@@ -1160,7 +1183,8 @@ async function loadPost(container, slug, posts, forMobile = false) {
 
     if (!post) {
       renderPostNotFound(container, forMobile);
-      currentPostSlug = slug;
+      currentPostSlug = slug || '__not-found__';
+      thoughtsPostRendered = true;
       return;
     }
 
@@ -1168,9 +1192,10 @@ async function loadPost(container, slug, posts, forMobile = false) {
     let mainImageHtml = '';
 
     if (post.mainImage) {
-      const [, id, dimensions, format] = post.mainImage.split('-');
-      const imageUrl = `https://cdn.sanity.io/images/${sanityConfig.projectId}/${sanityConfig.dataset}/${id}-${dimensions}.${format}`;
-      mainImageHtml = `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(post.title)}" class="post-main-image" loading="lazy">`;
+      const imageUrl = sanitizeMediaUrl(sanityImageRefToUrl(post.mainImage));
+      if (imageUrl) {
+        mainImageHtml = `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(post.title)}" class="post-main-image" loading="lazy">`;
+      }
     }
 
     const articleContent = `
@@ -1193,18 +1218,22 @@ async function loadPost(container, slug, posts, forMobile = false) {
     }
 
     currentPostSlug = slug;
+    thoughtsPostRendered = true;
     setThoughtsPostHash(slug);
   } catch (error) {
     if (seq !== thoughtsRenderSeq) return;
     renderPostError(container);
     currentPostSlug = slug || '__error__';
+    thoughtsPostRendered = true;
   }
 }
 
 function goBackToList(btn) {
   const container = btn.closest('.window-content');
   currentPostSlug = null;
+  thoughtsPostRendered = false;
   if (container) loadThoughtsContent(container, isMobile());
+  else nextThoughtsRender();
   clearUrlHash();
 }
 
@@ -1295,15 +1324,26 @@ function openThoughtsDeepLink(route) {
     openWindows.get('thoughts').focus();
   }
 
+  // Same slug already rendered: focus only. Do not refetch, which would bump
+  // the render token and could race with Back/Forward.
+  if (route.ok && thoughtsPostRendered && currentPostSlug === route.slug) {
+    return;
+  }
+
   const container = getThoughtsContainer();
   if (container) showThoughtsRoute(container, route, isMobile());
 }
 
 function showThoughtsListFromHash() {
-  // Browser Back to an empty hash while a post (or not-found state) is showing.
+  // Browser Back to an empty hash while a post (or not-found state) is showing,
+  // including while that post is still loading.
   if (!currentPostSlug) return;
   const container = getThoughtsContainer();
+  // Invalidate the in-flight post even if the Thoughts container is gone.
+  // loadThoughtsContent bumps the token again when the container exists.
+  nextThoughtsRender();
   currentPostSlug = null;
+  thoughtsPostRendered = false;
   if (container) loadThoughtsContent(container, isMobile());
 }
 
@@ -1403,6 +1443,7 @@ function initMobileBackButton() {
       const container = document.querySelector('#mobile-content .window-content');
       if (container) {
         currentPostSlug = null;
+        thoughtsPostRendered = false;
         loadThoughtsContent(container, true);
         clearUrlHash();
         return;
